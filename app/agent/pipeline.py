@@ -333,17 +333,48 @@ def run_field_report_pipeline(
     else:
         status = "VERIFIED_READY"
 
-    action_items = _build_action_items(category, severity, conflicts, combined_all)
+    if llm_extracted and isinstance(llm_extracted.get("action_items"), list) and llm_extracted["action_items"]:
+        parsed_actions: list[ActionItem] = []
+        for raw_item in llm_extracted["action_items"][:5]:
+            if isinstance(raw_item, dict) and raw_item.get("task"):
+                prio = str(raw_item.get("priority", "P2")).upper()
+                parsed_actions.append(
+                    ActionItem(
+                        task=str(raw_item["task"]),
+                        owner=str(raw_item.get("owner") or "Field Maintenance Team"),
+                        priority=prio if prio in ("P1", "P2", "P3") else "P2",  # type: ignore[arg-type]
+                    )
+                )
+        if conflicts:
+            parsed_actions.insert(
+                0,
+                ActionItem(
+                    task="Pause equipment operation and perform immediate on-site visual re-verification due to audio/photo conflict.",
+                    owner="Lead Safety & Reliability Engineer",
+                    priority="P1",
+                ),
+            )
+        action_items = parsed_actions or _build_action_items(category, severity, conflicts, combined_all)
+    else:
+        action_items = _build_action_items(category, severity, conflicts, combined_all)
 
-    summary_parts = [
-        f"{category.upper()} inspection at {site_name} ({asset_id}) rated {severity} severity."
-    ]
-    if visual_findings:
-        summary_parts.append(f"Visual check: {visual_findings[0]}.")
-    if conflicts:
-        summary_parts.append("Flagged cross-modal contradiction requiring immediate engineer review.")
-    elif missing_fields:
-        summary_parts.append(f"Missing {', '.join(missing_fields)}; follow-up requested.")
+    if llm_extracted and isinstance(llm_extracted.get("summary"), str) and llm_extracted["summary"].strip():
+        summary_text = llm_extracted["summary"].strip()
+        if conflicts:
+            summary_text += " Flagged cross-modal contradiction requiring immediate engineer review."
+        elif missing_fields:
+            summary_text += f" Missing {', '.join(missing_fields)}; follow-up requested."
+    else:
+        summary_parts = [
+            f"{category.upper()} inspection at {site_name} ({asset_id}) rated {severity} severity."
+        ]
+        if visual_findings:
+            summary_parts.append(f"Visual check: {visual_findings[0]}.")
+        if conflicts:
+            summary_parts.append("Flagged cross-modal contradiction requiring immediate engineer review.")
+        elif missing_fields:
+            summary_parts.append(f"Missing {', '.join(missing_fields)}; follow-up requested.")
+        summary_text = " ".join(summary_parts)
 
     guard_status = "WARNED" if (conflicts or missing_fields) else "COMPLETED"
     trace.append(
@@ -365,7 +396,7 @@ def run_field_report_pipeline(
         asset_id=asset_id,
         inspection_category=category,
         severity=severity,
-        summary=" ".join(summary_parts),
+        summary=summary_text,
         visual_findings=visual_findings,
         audio_claims=audio_claims,
         action_items=action_items,
