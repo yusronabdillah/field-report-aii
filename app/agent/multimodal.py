@@ -92,7 +92,7 @@ def detect_provider_mode() -> str:
 
 
 def _gemini_generate(parts: list[dict[str, Any]], generation_config: dict[str, Any] | None = None) -> str | None:
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").replace("\ufeff", "").strip()
     if not gemini_key:
         return None
     payload: dict[str, Any] = {"contents": [{"parts": parts}]}
@@ -117,7 +117,7 @@ def _gemini_generate(parts: list[dict[str, Any]], generation_config: dict[str, A
             .get("text", "")
             .strip()
         ) or None
-    except httpx.HTTPError:
+    except Exception:
         return None
 
 

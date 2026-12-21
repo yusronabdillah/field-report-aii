@@ -25,6 +25,7 @@ def ensure_seed_reports(conn: sqlite3.Connection) -> None:
             photo_tags=preset["photo_tags"],
             photo_filename=preset["photo_filename"],
             mode="strict_v2",
+            allow_llm=False,
         )
         save_report_to_db(
             conn,
