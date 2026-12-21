@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: field-report-ai-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: FIELDREPORT_DB_PATH
+        value: /tmp/field_reports.sqlite
+      - key: PYTHON_VERSION
+        value: 3.12.7
