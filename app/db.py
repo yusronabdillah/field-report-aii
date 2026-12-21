@@ -76,6 +76,8 @@ def resolve_db_path(db_path: str | Path | None = None) -> str:
     env_path = os.environ.get("FIELDREPORT_DB_PATH")
     if env_path:
         return env_path
+    if os.environ.get("VERCEL"):
+        return "/tmp/field_reports.sqlite"
     return str(DEFAULT_DB_PATH)
 
 
