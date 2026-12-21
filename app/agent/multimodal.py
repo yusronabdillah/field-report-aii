@@ -1,8 +1,9 @@
-"""Multimodal ingestion helpers (voice memo transcription, photo inspection, and optional live LLM calls)."""
+"""Multimodal ingestion helpers (voice memo transcription, photo inspection, and structured LLM extraction)."""
 
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 from typing import Any
@@ -79,6 +80,8 @@ VISUAL_DEFECT_KEYWORDS: dict[str, tuple[str, str]] = {
     "clean": ("Unit exterior appears clean and intact", "LOW"),
 }
 
+GEMINI_MODEL = "gemini-2.5-flash"
+
 
 def detect_provider_mode() -> str:
     if os.environ.get("GEMINI_API_KEY"):
@@ -88,13 +91,54 @@ def detect_provider_mode() -> str:
     return "simulator"
 
 
+def _gemini_generate(parts: list[dict[str, Any]], generation_config: dict[str, Any] | None = None) -> str | None:
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        return None
+    payload: dict[str, Any] = {"contents": [{"parts": parts}]}
+    if generation_config:
+        payload["generationConfig"] = generation_config
+    try:
+        resp = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": gemini_key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=25.0,
+        )
+        if resp.status_code != 200:
+            return None
+        candidates = resp.json().get("candidates", [])
+        if not candidates:
+            return None
+        return (
+            candidates[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        ) or None
+    except httpx.HTTPError:
+        return None
+
+
+def _audio_mime_type(filename: str) -> str:
+    lower = filename.lower()
+    if lower.endswith(".mp3"):
+        return "audio/mp3"
+    if lower.endswith(".m4a"):
+        return "audio/mp4"
+    if lower.endswith(".ogg"):
+        return "audio/ogg"
+    return "audio/wav"
+
+
 def transcribe_voice_memo(
     *,
     voice_transcript: str = "",
     audio_bytes: bytes | None = None,
     audio_filename: str = "",
 ) -> dict[str, Any]:
-    """Transcribe uploaded voice memo or normalize provided transcript."""
+    """Transcribe uploaded voice memo via Gemini / OpenAI Whisper or deterministic fallback."""
     cleaned = voice_transcript.strip()
     if cleaned:
         return {
@@ -104,7 +148,6 @@ def transcribe_voice_memo(
         }
 
     if audio_bytes and len(audio_bytes) > 0:
-        # If plain text transcript file uploaded as memo
         if audio_filename.lower().endswith(".txt"):
             decoded = audio_bytes.decode("utf-8", errors="ignore").strip()
             return {
@@ -113,7 +156,23 @@ def transcribe_voice_memo(
                 "source": "text_file",
             }
 
-        # Optional live OpenAI Whisper call when OPENAI_API_KEY is configured
+        # 1. Try Gemini multimodal audio transcription when GEMINI_API_KEY is configured
+        if os.environ.get("GEMINI_API_KEY"):
+            b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+            text = _gemini_generate(
+                [
+                    {"text": "Transcribe this field technician voice memo accurately in plain text."},
+                    {"inline_data": {"mime_type": _audio_mime_type(audio_filename), "data": b64_audio}},
+                ]
+            )
+            if text:
+                return {
+                    "status": "COMPLETED",
+                    "transcript": text,
+                    "source": "gemini_audio",
+                }
+
+        # 2. Try OpenAI Whisper when OPENAI_API_KEY is configured
         openai_key = os.environ.get("OPENAI_API_KEY")
         if openai_key:
             try:
@@ -142,7 +201,7 @@ def transcribe_voice_memo(
             except httpx.HTTPError:
                 pass
 
-        # Deterministic fallback based on filename clues
+        # 3. Deterministic fallback based on filename clues
         hint = re.sub(r"[_\-.]+", " ", os.path.splitext(audio_filename)[0]).strip()
         return {
             "status": "COMPLETED",
@@ -163,51 +222,35 @@ def inspect_site_photo(
     photo_bytes: bytes | None = None,
     photo_filename: str = "",
 ) -> dict[str, Any]:
-    """Inspect site photo via live Vision LLM (if configured) or deterministic visual tag/filename analyzer."""
-    # Optional live Gemini Vision inspection if GEMINI_API_KEY is set and image bytes exist
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    if gemini_key and photo_bytes and len(photo_bytes) > 0:
-        try:
-            b64 = base64.b64encode(photo_bytes).decode("ascii")
-            mime = "image/png" if photo_filename.lower().endswith(".png") else "image/jpeg"
-            resp = httpx.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}",
-                json={
-                    "contents": [
-                        {
-                            "parts": [
-                                {
-                                    "text": (
-                                        "List concise industrial inspection defects or normal conditions visible "
-                                        "in this field photo in 1-2 short sentences."
-                                    )
-                                },
-                                {"inline_data": {"mime_type": mime, "data": b64}},
-                            ]
-                        }
-                    ]
-                },
-                timeout=20.0,
-            )
-            if resp.status_code == 200:
-                candidates = resp.json().get("candidates", [])
-                if candidates:
-                    text = (
-                        candidates[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                        .strip()
+    """Inspect site photo via Gemini Vision (if configured) or deterministic visual tag/filename analyzer."""
+    if os.environ.get("GEMINI_API_KEY") and photo_bytes and len(photo_bytes) > 0:
+        b64 = base64.b64encode(photo_bytes).decode("ascii")
+        lower = photo_filename.lower()
+        mime = (
+            "image/png"
+            if lower.endswith(".png")
+            else "image/webp"
+            if lower.endswith(".webp")
+            else "image/jpeg"
+        )
+        text = _gemini_generate(
+            [
+                {
+                    "text": (
+                        "Inspect this field/equipment photo. List visible equipment, defects (leaks, scorch, cracks, rust, frost), "
+                        "or normal operating indicators in 1-2 concise sentences."
                     )
-                    if text:
-                        return {
-                            "status": "COMPLETED",
-                            "findings": [text],
-                            "visual_severity": _infer_visual_severity(text),
-                            "source": "gemini_vision",
-                        }
-        except httpx.HTTPError:
-            pass
+                },
+                {"inline_data": {"mime_type": mime, "data": b64}},
+            ]
+        )
+        if text:
+            return {
+                "status": "COMPLETED",
+                "findings": [text],
+                "visual_severity": _infer_visual_severity(text),
+                "source": "gemini_vision",
+            }
 
     combined_signal = f"{photo_tags} {photo_filename}".lower()
     if not combined_signal.strip() and not (photo_bytes and len(photo_bytes) > 0):
@@ -240,6 +283,43 @@ def inspect_site_photo(
         "visual_severity": highest_sev,
         "source": "vision_simulator",
     }
+
+
+def extract_structured_with_llm(
+    *,
+    field_notes: str,
+    transcript: str,
+    visual_findings: list[str],
+) -> dict[str, Any] | None:
+    """Use Gemini Structured JSON output when GEMINI_API_KEY is available; returns None on fallback."""
+    if not os.environ.get("GEMINI_API_KEY"):
+        return None
+
+    prompt = (
+        "You are an industrial field inspection extractor. Return ONLY valid JSON with keys: "
+        "site_name (string, or 'UNKNOWN_SITE' if not stated), "
+        "asset_id (string, or 'UNKNOWN_ASSET' if not stated), "
+        "inspection_category (one of: electrical, mechanical, hvac, structural, safety, general), "
+        "severity (one of: LOW, MEDIUM, HIGH, CRITICAL), "
+        "summary (2 concise sentences), "
+        "action_items (array of {task, owner, priority} where priority is P1, P2, or P3).\n\n"
+        f"Field Notes: {field_notes or 'None'}\n"
+        f"Voice Transcript: {transcript or 'None'}\n"
+        f"Visual Findings: {'; '.join(visual_findings) if visual_findings else 'None'}"
+    )
+    raw = _gemini_generate(
+        [{"text": prompt}],
+        generation_config={"responseMimeType": "application/json"},
+    )
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "inspection_category" in parsed and "severity" in parsed:
+            return parsed
+    except json.JSONDecodeError:
+        return None
+    return None
 
 
 def _infer_visual_severity(text: str) -> str:

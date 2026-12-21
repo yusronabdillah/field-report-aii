@@ -7,8 +7,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
+
+load_dotenv()
 
 from app.agent.multimodal import FIELD_PRESETS
 from app.agent.pipeline import run_field_report_pipeline, save_report_to_db

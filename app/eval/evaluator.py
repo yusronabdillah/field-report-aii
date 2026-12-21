@@ -59,6 +59,7 @@ def evaluate_pipeline_mode(
             photo_tags=case.photo_tags,
             photo_filename=case.photo_filename,
             mode=mode,
+            allow_llm=False,
         )
         # Pydantic instantiation guarantees schema validity
         schema_pass += 1

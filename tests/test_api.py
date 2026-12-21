@@ -12,6 +12,8 @@ from app.main import app
 
 def test_field_report_api_end_to_end(tmp_path: Path):
     os.environ["FIELDREPORT_DB_PATH"] = str(tmp_path / "test_field_reports.sqlite")
+    os.environ["GEMINI_API_KEY"] = ""
+    os.environ["OPENAI_API_KEY"] = ""
     with TestClient(app) as client:
         home = client.get("/")
         assert home.status_code == 200

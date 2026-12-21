@@ -12,6 +12,7 @@ from typing import Any
 
 from app.agent.multimodal import (
     detect_provider_mode,
+    extract_structured_with_llm,
     inspect_site_photo,
     transcribe_voice_memo,
 )
@@ -179,6 +180,7 @@ def run_field_report_pipeline(
     photo_bytes: bytes | None = None,
     photo_filename: str = "",
     mode: PipelineMode = "strict_v2",
+    allow_llm: bool = True,
 ) -> FieldReportPayload:
     """Execute the 4-step multimodal agent pipeline and validate via Pydantic."""
     trace: list[AgentTraceStep] = []
@@ -233,23 +235,51 @@ def run_field_report_pipeline(
         )
     )
 
-    # Step 3: StructuredExtractor
+    # Step 3: StructuredExtractor (Live LLM JSON when configured, deterministic rules as fallback)
     t2 = time.perf_counter()
     combined_all = " ".join([field_notes, transcript, " ".join(visual_findings), photo_tags]).strip()
-    site_name = _extract_site_name(f"{field_notes}\n{transcript}")
-    asset_id = _extract_asset_id(f"{field_notes}\n{transcript}")
-    category = _infer_category(combined_all)
-    text_sev = _infer_text_severity(f"{field_notes} {transcript}")
+    llm_extracted = (
+        extract_structured_with_llm(
+            field_notes=field_notes,
+            transcript=transcript,
+            visual_findings=visual_findings,
+        )
+        if (mode == "strict_v2" and allow_llm)
+        else None
+    )
 
-    if mode == "baseline_v1":
-        # Naive v1 trusts text/audio severity alone and ignores visual severity escalation
-        severity = text_sev
-    else:
+    valid_categories = {"electrical", "mechanical", "hvac", "structural", "safety", "general"}
+    valid_severities = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+
+    if llm_extracted:
+        site_name = str(llm_extracted.get("site_name") or "UNKNOWN_SITE").strip() or "UNKNOWN_SITE"
+        asset_id = str(llm_extracted.get("asset_id") or "UNKNOWN_ASSET").strip() or "UNKNOWN_ASSET"
+        raw_cat = str(llm_extracted.get("inspection_category", "general")).lower()
+        category = raw_cat if raw_cat in valid_categories else _infer_category(combined_all)  # type: ignore[assignment]
+        raw_sev = str(llm_extracted.get("severity", "LOW")).upper()
+        llm_sev: SeverityLevel = raw_sev if raw_sev in valid_severities else _infer_text_severity(combined_all)  # type: ignore[assignment]
         severity = (
             visual_sev
-            if SEVERITY_ORDER[visual_sev] > SEVERITY_ORDER[text_sev]
-            else text_sev
+            if SEVERITY_ORDER[visual_sev] > SEVERITY_ORDER[llm_sev]
+            else llm_sev
         )
+        extraction_source = "llm_structured_json"
+    else:
+        site_name = _extract_site_name(f"{field_notes}\n{transcript}")
+        asset_id = _extract_asset_id(f"{field_notes}\n{transcript}")
+        category = _infer_category(combined_all)
+        text_sev = _infer_text_severity(f"{field_notes} {transcript}")
+
+        if mode == "baseline_v1":
+            # Naive v1 trusts text/audio severity alone and ignores visual severity escalation
+            severity = text_sev
+        else:
+            severity = (
+                visual_sev
+                if SEVERITY_ORDER[visual_sev] > SEVERITY_ORDER[text_sev]
+                else text_sev
+            )
+        extraction_source = "rule_extractor"
 
     trace.append(
         AgentTraceStep(
@@ -257,7 +287,7 @@ def run_field_report_pipeline(
             step_name="StructuredExtractor",
             step_status="COMPLETED",
             duration_ms=round((time.perf_counter() - t2) * 1000, 2),
-            output_summary=f"Mapped to category='{category}', severity='{severity}', asset='{asset_id}'.",
+            output_summary=f"Mapped via {extraction_source} to category='{category}', severity='{severity}', asset='{asset_id}'.",
         )
     )
 
