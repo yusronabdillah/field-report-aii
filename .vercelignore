@@ -1,0 +1,11 @@
+.venv/
+.vercel/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+*.sqlite
+*.db
+.env
+.env.local
+.git/
