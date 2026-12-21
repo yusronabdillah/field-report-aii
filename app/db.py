@@ -10,7 +10,7 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "field_repor
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
+PRAGMA journal_mode = DELETE;
 
 CREATE TABLE IF NOT EXISTS field_reports (
     id TEXT PRIMARY KEY,
@@ -76,7 +76,13 @@ def resolve_db_path(db_path: str | Path | None = None) -> str:
     env_path = os.environ.get("FIELDREPORT_DB_PATH")
     if env_path:
         return env_path
-    if os.environ.get("VERCEL"):
+    project_root = DEFAULT_DB_PATH.parent.parent
+    if (
+        os.environ.get("VERCEL")
+        or os.environ.get("VERCEL_ENV")
+        or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+        or not os.access(project_root, os.W_OK)
+    ):
         return "/tmp/field_reports.sqlite"
     return str(DEFAULT_DB_PATH)
 
@@ -84,8 +90,13 @@ def resolve_db_path(db_path: str | Path | None = None) -> str:
 def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     target = resolve_db_path(db_path)
     if target != ":memory:":
-        Path(target).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target, check_same_thread=False)
+        try:
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(target, check_same_thread=False)
+        except OSError:
+            conn = sqlite3.connect("/tmp/field_reports.sqlite", check_same_thread=False)
+    else:
+        conn = sqlite3.connect(target, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
